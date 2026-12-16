@@ -13,12 +13,18 @@ The report is meant to include:
 
 ## What works now
 
-The program prints a sample report with fake numbers. It also reads a config file and prints which destinations are on or off. It does not call AWS, and it does not send the message yet.
+The program reads a config file and prints which destinations are on or off. It then asks AWS Cost Explorer for the latest complete day's total. That figure is Unblended Cost, with credits and refunds left out. Today's charges are skipped because they are still incomplete. If AWS has not marked any recent day complete, the program uses the latest earlier day and says that it is still estimated. The rest of the printed report is sample data. The message is not sent yet.
+
+Each run calls Cost Explorer once. That API call costs $0.01.
+
+The program uses the AWS credentials already on this machine (`aws configure`, or access keys in the environment). The identity needs permission for `ce:GetCostAndUsage`. Cost Explorer is called in `us-east-1`.
 
 Requires Python 3.11.
 
 ```bash
-python3.11 cost_report.py --config config.example.json
+python3.11 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python cost_report.py --config config.example.json
 ```
 
 ## Config

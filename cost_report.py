@@ -1,21 +1,33 @@
-"""Print a sample daily AWS cost report.
+"""Print a daily AWS cost report.
 
-The figures are fake. A config file lists where the report would be sent.
-Later steps replace the figures with Cost Explorer data and send the text.
+The latest complete day's total comes from Cost Explorer. The rest of the
+report is still sample data. A config file lists where the report would be sent.
 """
 
 import argparse
 import json
 import sys
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import ClientError, NoCredentialsError
 
 
 SUPPORTED_DESTINATION_TYPES = ("google_chat",)
+COST_EXPLORER_REGION = "us-east-1"
+DAILY_LOOKBACK_DAYS = 4
+EXCLUDED_RECORD_TYPES = ("Credit", "Refund")
 
 
 class ConfigError(Exception):
     """The config file is missing, unreadable, or does not match the expected shape."""
+
+
+class CostExplorerError(Exception):
+    """Cost Explorer returned no daily total this program can report."""
 
 
 @dataclass(frozen=True)
@@ -28,6 +40,14 @@ class Destination:
 @dataclass(frozen=True)
 class Config:
     destinations: tuple
+
+
+@dataclass(frozen=True)
+class DayTotal:
+    day: date
+    amount: Decimal
+    unit: str
+    estimated: bool
 
 
 @dataclass(frozen=True)
@@ -155,6 +175,86 @@ def _destination_from_item(index, item):
     return Destination(destination_type=destination_type, name=name, enabled=enabled)
 
 
+def select_latest_complete_day(results, today):
+    days = []
+    for item in results:
+        day = date.fromisoformat(item["TimePeriod"]["Start"])
+        if day >= today:
+            continue
+        cost = item["Total"]["UnblendedCost"]
+        days.append(
+            DayTotal(
+                day=day,
+                amount=Decimal(cost["Amount"]),
+                unit=cost["Unit"],
+                estimated=bool(item.get("Estimated", False)),
+            )
+        )
+    if not days:
+        raise CostExplorerError("Cost Explorer returned no daily totals before today.")
+    complete = [item for item in days if not item.estimated]
+    pool = complete if complete else days
+    return max(pool, key=lambda item: item.day)
+
+
+def cost_explorer_client():
+    session = boto3.Session()
+    return session.client(
+        "ce",
+        region_name=COST_EXPLORER_REGION,
+        config=BotoConfig(
+            retries={"total_max_attempts": 3, "mode": "adaptive"},
+            connect_timeout=5,
+            read_timeout=30,
+        ),
+    )
+
+
+def fetch_daily_totals(client, today):
+    start = today - timedelta(days=DAILY_LOOKBACK_DAYS)
+    end = today + timedelta(days=1)
+    request = {
+        "TimePeriod": {"Start": start.isoformat(), "End": end.isoformat()},
+        "Granularity": "DAILY",
+        "Metrics": ["UnblendedCost"],
+        "Filter": {
+            "Not": {
+                "Dimensions": {
+                    "Key": "RECORD_TYPE",
+                    "Values": list(EXCLUDED_RECORD_TYPES),
+                }
+            }
+        },
+    }
+    results = []
+    # GetCostAndUsage has no paginator. Follow NextPageToken until it is absent.
+    while True:
+        page = client.get_cost_and_usage(**request)
+        results.extend(page.get("ResultsByTime", []))
+        token = page.get("NextPageToken")
+        if not token:
+            return results
+        request["NextPageToken"] = token
+
+
+def fetch_latest_complete_day(today):
+    results = fetch_daily_totals(cost_explorer_client(), today)
+    return select_latest_complete_day(results, today)
+
+
+def describe_latest_day(day_total):
+    if day_total.estimated:
+        label = "Latest day from AWS (still estimated)"
+    else:
+        label = "Latest complete day from AWS"
+    return "\n".join(
+        [
+            f"{label}: {day_total.day.isoformat()}",
+            f"Total: {format_money(day_total.amount, day_total.unit)}",
+        ]
+    )
+
+
 def describe_destinations(config):
     enabled = [item for item in config.destinations if item.enabled]
     if not enabled:
@@ -200,11 +300,27 @@ def main(argv=None):
     try:
         config = load_config(args.config)
         print(describe_destinations(config))
+        latest = fetch_latest_complete_day(date.today())
     except ConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    except CostExplorerError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except NoCredentialsError:
+        print(
+            "Error: AWS credentials were not found. "
+            "Configure them with aws configure, or set AWS access keys in the environment.",
+            file=sys.stderr,
+        )
+        return 1
+    except ClientError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     print()
-    print("Sample data. Later this text will be filled from AWS and sent to the destinations above.")
+    print(describe_latest_day(latest))
+    print()
+    print("Sample data. The report below is still fake.")
     print()
     print(render(sample_report()))
     return 0
