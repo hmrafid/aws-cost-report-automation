@@ -1,7 +1,8 @@
 """Print a daily AWS cost report.
 
-The latest complete day's total comes from Cost Explorer. The rest of the
-report is still sample data. A config file lists where the report would be sent.
+The latest day, the day before it, and the change come from Cost Explorer.
+The rest of the report is still sample data. A config file lists where the
+report would be sent.
 """
 
 import argparse
@@ -175,26 +176,41 @@ def _destination_from_item(index, item):
     return Destination(destination_type=destination_type, name=name, enabled=enabled)
 
 
-def select_latest_complete_day(results, today):
-    days = []
+def day_totals_by_date(results, today):
+    totals = {}
     for item in results:
         day = date.fromisoformat(item["TimePeriod"]["Start"])
         if day >= today:
             continue
         cost = item["Total"]["UnblendedCost"]
-        days.append(
-            DayTotal(
-                day=day,
-                amount=Decimal(cost["Amount"]),
-                unit=cost["Unit"],
-                estimated=bool(item.get("Estimated", False)),
-            )
+        totals[day] = DayTotal(
+            day=day,
+            amount=Decimal(cost["Amount"]),
+            unit=cost["Unit"],
+            estimated=bool(item.get("Estimated", False)),
         )
-    if not days:
+    return totals
+
+
+def select_latest_day_and_previous(results, today):
+    totals = day_totals_by_date(results, today)
+    earliest = today - timedelta(days=DAILY_LOOKBACK_DAYS)
+    candidates = [item for day, item in totals.items() if day >= earliest]
+    if not candidates:
         raise CostExplorerError("Cost Explorer returned no daily totals before today.")
-    complete = [item for item in days if not item.estimated]
-    pool = complete if complete else days
-    return max(pool, key=lambda item: item.day)
+    complete = [item for item in candidates if not item.estimated]
+    pool = complete if complete else candidates
+    latest = max(pool, key=lambda item: item.day)
+    previous_day = latest.day - timedelta(days=1)
+    previous = totals.get(previous_day)
+    if previous is None:
+        previous = DayTotal(
+            day=previous_day,
+            amount=Decimal("0"),
+            unit=latest.unit,
+            estimated=False,
+        )
+    return latest, previous
 
 
 def cost_explorer_client():
@@ -211,7 +227,8 @@ def cost_explorer_client():
 
 
 def fetch_daily_totals(client, today):
-    start = today - timedelta(days=DAILY_LOOKBACK_DAYS)
+    # One extra day so the day before the oldest candidate is in the results.
+    start = today - timedelta(days=DAILY_LOOKBACK_DAYS + 1)
     end = today + timedelta(days=1)
     request = {
         "TimePeriod": {"Start": start.isoformat(), "End": end.isoformat()},
@@ -237,20 +254,23 @@ def fetch_daily_totals(client, today):
         request["NextPageToken"] = token
 
 
-def fetch_latest_complete_day(today):
+def fetch_day_comparison(today):
     results = fetch_daily_totals(cost_explorer_client(), today)
-    return select_latest_complete_day(results, today)
+    return select_latest_day_and_previous(results, today)
 
 
-def describe_latest_day(day_total):
-    if day_total.estimated:
+def describe_day_comparison(latest, previous):
+    if latest.estimated:
         label = "Latest day from AWS (still estimated)"
     else:
         label = "Latest complete day from AWS"
     return "\n".join(
         [
-            f"{label}: {day_total.day.isoformat()}",
-            f"Total: {format_money(day_total.amount, day_total.unit)}",
+            f"{label}: {latest.day.isoformat()}",
+            f"Total: {format_money(latest.amount, latest.unit)}",
+            f"Previous day: {previous.day.isoformat()}",
+            f"Total: {format_money(previous.amount, previous.unit)}",
+            f"Change: {format_change(latest.amount, previous.amount, latest.unit)}",
         ]
     )
 
@@ -300,7 +320,7 @@ def main(argv=None):
     try:
         config = load_config(args.config)
         print(describe_destinations(config))
-        latest = fetch_latest_complete_day(date.today())
+        latest, previous = fetch_day_comparison(date.today())
     except ConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -318,7 +338,7 @@ def main(argv=None):
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     print()
-    print(describe_latest_day(latest))
+    print(describe_day_comparison(latest, previous))
     print()
     print("Sample data. The report below is still fake.")
     print()
