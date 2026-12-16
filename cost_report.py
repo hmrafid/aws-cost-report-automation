@@ -1,11 +1,33 @@
 """Print a sample daily AWS cost report.
 
-The figures are fake. Later steps replace them with Cost Explorer data
-and send this same text to the destinations listed in a config file.
+The figures are fake. A config file lists where the report would be sent.
+Later steps replace the figures with Cost Explorer data and send the text.
 """
 
+import argparse
+import json
+import sys
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
+
+
+SUPPORTED_DESTINATION_TYPES = ("google_chat",)
+
+
+class ConfigError(Exception):
+    """The config file is missing, unreadable, or does not match the expected shape."""
+
+
+@dataclass(frozen=True)
+class Destination:
+    destination_type: str
+    name: str
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class Config:
+    destinations: tuple
 
 
 @dataclass(frozen=True)
@@ -93,6 +115,59 @@ def render(report):
     return "\n".join(lines)
 
 
+def load_config(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError as exc:
+        raise ConfigError(f"Config file not found: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"Config file is not valid JSON: {path}") from exc
+
+    if not isinstance(data, dict) or "destinations" not in data:
+        raise ConfigError("Config must contain a destinations list.")
+    raw_destinations = data["destinations"]
+    if not isinstance(raw_destinations, list):
+        raise ConfigError("destinations must be a list.")
+
+    destinations = tuple(
+        _destination_from_item(index, item)
+        for index, item in enumerate(raw_destinations, start=1)
+    )
+    return Config(destinations=destinations)
+
+
+def _destination_from_item(index, item):
+    if not isinstance(item, dict):
+        raise ConfigError(f"Destination {index} must be an object.")
+    name = item.get("name")
+    destination_type = item.get("type")
+    enabled = item.get("enabled")
+    if not isinstance(name, str) or name.strip() == "":
+        raise ConfigError(f"Destination {index} needs a name.")
+    if destination_type not in SUPPORTED_DESTINATION_TYPES:
+        supported = ", ".join(SUPPORTED_DESTINATION_TYPES)
+        raise ConfigError(
+            f"Destination {index} has type {destination_type!r}. Supported types: {supported}."
+        )
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"Destination {index} needs enabled set to true or false.")
+    return Destination(destination_type=destination_type, name=name, enabled=enabled)
+
+
+def describe_destinations(config):
+    enabled = [item for item in config.destinations if item.enabled]
+    if not enabled:
+        raise ConfigError(
+            "No destination is enabled. Set enabled to true for at least one destination."
+        )
+    lines = ["Destinations:"]
+    for item in config.destinations:
+        state = "on" if item.enabled else "off"
+        lines.append(f"- {item.name} ({item.destination_type}): {state}")
+    return "\n".join(lines)
+
+
 def sample_report():
     return CostReport(
         latest_day="2026-12-15",
@@ -118,11 +193,22 @@ def sample_report():
     )
 
 
-def main():
-    print("Sample data. Later this text will be filled from AWS and sent to Google Chat.")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Print a daily AWS cost report.")
+    parser.add_argument("--config", required=True, help="Path to the JSON config file")
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+        print(describe_destinations(config))
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print()
+    print("Sample data. Later this text will be filled from AWS and sent to the destinations above.")
     print()
     print(render(sample_report()))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

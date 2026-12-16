@@ -1,0 +1,14 @@
+{
+  "destinations": [
+    {
+      "type": "google_chat",
+      "name": "billing",
+      "enabled": true
+    },
+    {
+      "type": "google_chat",
+      "name": "personal",
+      "enabled": false
+    }
+  ]
+}
